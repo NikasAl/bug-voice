@@ -1,0 +1,503 @@
+#!/usr/bin/env python3
+"""
+Bug Voice - Voice-powered bug tracker for terminal
+Record voice commands and save bugs to project files
+
+Usage:
+    bug-voice                    # Record and create a bug
+    bug-voice --list             # List bugs for current project
+    bug-voice --done <id>        # Mark bug as done
+    bug-voice --project init     # Initialize project
+    bug-voice --config           # Configure settings
+"""
+
+import os
+import sys
+import json
+import hashlib
+import subprocess
+from datetime import datetime
+from pathlib import Path
+from typing import Optional, Dict, Any
+
+try:
+    import click
+    from rich.console import Console
+    from rich.panel import Panel
+    from rich.table import Table
+    from rich.prompt import Prompt, Confirm
+    from rich.progress import Progress, SpinnerColumn, TextColumn
+    import requests
+    import sounddevice as sd
+    import numpy as np
+except ImportError as e:
+    print(f"Missing dependency: {e.name}")
+    print("Run: pip install -r requirements.txt")
+    sys.exit(1)
+
+console = Console()
+
+# ============================================================================
+# Configuration
+# ============================================================================
+
+CONFIG_DIR = Path.home() / ".bug-voice"
+CONFIG_FILE = CONFIG_DIR / "config.json"
+BUGS_DIR_NAME = ".bugs"
+BUGS_FILE_NAME = "bugs.md"
+
+def get_config() -> Dict[str, Any]:
+    """Load global configuration"""
+    if CONFIG_FILE.exists():
+        return json.loads(CONFIG_FILE.read_text())
+    return {"api_key": "", "default_language": "ru"}
+
+def save_config(config: Dict[str, Any]):
+    """Save global configuration"""
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    CONFIG_FILE.write_text(json.dumps(config, indent=2))
+
+def get_project_config(project_dir: Path) -> Dict[str, Any]:
+    """Load project configuration"""
+    config_file = project_dir / BUGS_DIR_NAME / "config.json"
+    if config_file.exists():
+        return json.loads(config_file.read_text())
+    return {"name": "", "chat_url": "", "created_at": ""}
+
+def save_project_config(project_dir: Path, config: Dict[str, Any]):
+    """Save project configuration"""
+    bugs_dir = project_dir / BUGS_DIR_NAME
+    bugs_dir.mkdir(parents=True, exist_ok=True)
+    config_file = bugs_dir / "config.json"
+    config_file.write_text(json.dumps(config, indent=2))
+
+def get_bugs_file(project_dir: Path) -> Path:
+    """Get bugs.md file path"""
+    return project_dir / BUGS_DIR_NAME / BUGS_FILE_NAME
+
+# ============================================================================
+# API Client
+# ============================================================================
+
+class ZAIClient:
+    """Client for Z.AI API"""
+
+    BASE_URL = "https://api.z.ai/v1"
+
+    def __init__(self, api_key: str):
+        self.api_key = api_key
+        self.session = requests.Session()
+        self.session.headers.update({
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json"
+        })
+
+    def transcribe_audio(self, audio_base64: str) -> str:
+        """Transcribe audio using ASR API"""
+        response = self.session.post(
+            f"{self.BASE_URL}/audio/asr",
+            json={"file_base64": audio_base64}
+        )
+        response.raise_for_status()
+        return response.json().get("text", "")
+
+    def parse_command(self, text: str, project_name: str = "") -> Dict[str, str]:
+        """Parse voice command using LLM"""
+        prompt = f"""Проанализируй текст голосовой команды и извлеки информацию о баге.
+
+Текст: "{text}"
+{"Известный проект: " + project_name if project_name else ""}
+
+Ответь в формате JSON:
+{{
+    "project": "название проекта (если не указан, используй текущий)",
+    "type": "bug|task|feature",
+    "description": "краткое описание проблемы на русском",
+    "priority": "low|medium|high"
+}}
+
+Только JSON, без объяснений."""
+
+        response = self.session.post(
+            f"{self.BASE_URL}/chat/completions",
+            json={
+                "model": "glm-4-flash",
+                "messages": [
+                    {"role": "system", "content": "Ты помощник для парсинга команд. Отвечай только валидным JSON."},
+                    {"role": "user", "content": prompt}
+                ],
+                "temperature": 0.1
+            }
+        )
+        response.raise_for_status()
+
+        try:
+            content = response.json()["choices"][0]["message"]["content"]
+            # Extract JSON from response
+            if "```json" in content:
+                content = content.split("```json")[1].split("```")[0]
+            elif "```" in content:
+                content = content.split("```")[1].split("```")[0]
+            return json.loads(content.strip())
+        except (KeyError, json.JSONDecodeError):
+            return {
+                "project": project_name or "unknown",
+                "type": "bug",
+                "description": text,
+                "priority": "medium"
+            }
+
+# ============================================================================
+# Audio Recording
+# ============================================================================
+
+def record_audio(duration: int = 30, sample_rate: int = 16000) -> np.ndarray:
+    """Record audio from microphone"""
+    console.print(Panel(
+        "[bold red]Recording...[/bold red] Press Ctrl+C to stop",
+        title="Bug Voice"
+    ))
+
+    try:
+        recording = sd.rec(
+            int(duration * sample_rate),
+            samplerate=sample_rate,
+            channels=1,
+            dtype=np.int16
+        )
+        sd.wait()
+        return recording.flatten()
+    except KeyboardInterrupt:
+        sd.stop()
+        raise
+
+def audio_to_base64(audio: np.ndarray, sample_rate: int = 16000) -> str:
+    """Convert audio array to base64 WAV"""
+    import base64
+    import io
+    import wave
+
+    buffer = io.BytesIO()
+    with wave.open(buffer, 'wb') as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)  # 16-bit
+        wf.setframerate(sample_rate)
+        wf.writeframes(audio.tobytes())
+
+    return base64.b64encode(buffer.getvalue()).decode('utf-8')
+
+# ============================================================================
+# Bug Storage
+# ============================================================================
+
+def generate_bug_id() -> str:
+    """Generate unique bug ID"""
+    timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+    return f"BUG-{timestamp}"
+
+def save_bug(project_dir: Path, bug: Dict[str, Any]) -> str:
+    """Save bug to bugs.md file"""
+    bugs_file = get_bugs_file(project_dir)
+    bugs_dir = bugs_file.parent
+    bugs_dir.mkdir(parents=True, exist_ok=True)
+
+    # Create bug entry
+    bug_id = generate_bug_id()
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+    project_config = get_project_config(project_dir)
+
+    entry = f"""
+### {bug_id} | {timestamp}
+**Статус:** 🔴 Открыт
+**Тип:** {bug.get('type', 'bug').upper()}
+**Приоритет:** {bug.get('priority', 'medium')}
+**Описание:** {bug.get('description', '')}
+{"**URL чата:** " + project_config.get('chat_url', '') if project_config.get('chat_url') else ""}
+"""
+
+    # Append to file
+    if not bugs_file.exists():
+        bugs_file.write_text(f"# Баги проекта {project_config.get('name', 'Unknown')}\n\n## 📋 Очередь\n")
+
+    with open(bugs_file, 'a', encoding='utf-8') as f:
+        f.write(entry)
+
+    return bug_id
+
+def list_bugs(project_dir: Path) -> list:
+    """List all bugs from file"""
+    bugs_file = get_bugs_file(project_dir)
+    if not bugs_file.exists():
+        return []
+
+    content = bugs_file.read_text(encoding='utf-8')
+    bugs = []
+
+    # Parse bugs from markdown
+    lines = content.split('\n')
+    current_bug = None
+
+    for line in lines:
+        if line.startswith('### BUG-'):
+            if current_bug:
+                bugs.append(current_bug)
+            bug_id = line.split('|')[0].strip().replace('### ', '')
+            timestamp = line.split('|')[1].strip() if '|' in line else ''
+            current_bug = {
+                'id': bug_id,
+                'timestamp': timestamp,
+                'status': 'Открыт',
+                'description': ''
+            }
+        elif current_bug and line.startswith('**Описание:**'):
+            current_bug['description'] = line.replace('**Описание:**', '').strip()
+        elif current_bug and line.startswith('**Статус:**'):
+            if '✅' in line or 'Закрыт' in line:
+                current_bug['status'] = 'Закрыт'
+
+    if current_bug:
+        bugs.append(current_bug)
+
+    return bugs
+
+def mark_bug_done(project_dir: Path, bug_id: str) -> bool:
+    """Mark bug as done"""
+    bugs_file = get_bugs_file(project_dir)
+    if not bugs_file.exists():
+        return False
+
+    content = bugs_file.read_text(encoding='utf-8')
+    # Replace status for the bug
+    updated = content.replace(
+        f"### {bug_id}",
+        f"### {bug_id}"
+    )
+
+    # Find and replace status line for this bug
+    lines = updated.split('\n')
+    found_bug = False
+    for i, line in enumerate(lines):
+        if f"### {bug_id}" in line:
+            found_bug = True
+        if found_bug and line.startswith('**Статус:**'):
+            lines[i] = '**Статус:** ✅ Закрыт'
+            break
+
+    bugs_file.write_text('\n'.join(lines), encoding='utf-8')
+    return found_bug
+
+# ============================================================================
+# CLI Commands
+# ============================================================================
+
+@click.group(invoke_without_command=True)
+@click.option('--list', '-l', 'list_flag', is_flag=True, help='List bugs')
+@click.option('--done', '-d', 'done_id', help='Mark bug as done')
+@click.option('--project', '-p', 'project_cmd', help='Project command (init)')
+@click.option('--config', '-c', 'config_flag', is_flag=True, help='Configure settings')
+@click.pass_context
+def cli(ctx, list_flag, done_id, project_cmd, config_flag):
+    """Bug Voice - Voice-powered bug tracker"""
+    ctx.ensure_object(dict)
+
+    if config_flag:
+        configure()
+        return
+
+    if project_cmd:
+        if project_cmd == 'init':
+            init_project()
+        else:
+            console.print(f"[red]Unknown project command: {project_cmd}[/red]")
+        return
+
+    if list_flag:
+        show_bugs()
+        return
+
+    if done_id:
+        mark_done(done_id)
+        return
+
+    # Default: record new bug
+    record_bug()
+
+def configure():
+    """Configure API key"""
+    console.print(Panel("Bug Voice Configuration", style="bold blue"))
+
+    config = get_config()
+
+    api_key = Prompt.ask(
+        "Enter your Z.AI API key",
+        default=config.get('api_key', ''),
+        password=True
+    )
+
+    config['api_key'] = api_key
+
+    lang = Prompt.ask(
+        "Default language for recognition",
+        default=config.get('default_language', 'ru'),
+        choices=['ru', 'en']
+    )
+    config['default_language'] = lang
+
+    save_config(config)
+    console.print("[green]Configuration saved![/green]")
+
+def init_project():
+    """Initialize project in current directory"""
+    project_dir = Path.cwd()
+
+    console.print(Panel("Project Initialization", style="bold blue"))
+
+    name = Prompt.ask("Project name", default=project_dir.name)
+    chat_url = Prompt.ask("Chat URL (optional, press Enter to skip)", default="")
+
+    config = {
+        "name": name,
+        "chat_url": chat_url,
+        "created_at": datetime.now().isoformat()
+    }
+
+    save_project_config(project_dir, config)
+
+    # Create bugs.md
+    bugs_file = get_bugs_file(project_dir)
+    if not bugs_file.exists():
+        bugs_file.parent.mkdir(parents=True, exist_ok=True)
+        bugs_file.write_text(f"""# Баги проекта {name}
+
+## 📋 Очередь
+
+## ✅ Выполнено
+""", encoding='utf-8')
+
+    console.print(f"[green]Project '{name}' initialized![/green]")
+    console.print(f"Bugs file: {bugs_file}")
+
+def show_bugs():
+    """Show bugs for current project"""
+    project_dir = Path.cwd()
+    project_config = get_project_config(project_dir)
+
+    if not project_config.get('name'):
+        console.print("[red]No project found. Run 'bug-voice --project init' first.[/red]")
+        return
+
+    bugs = list_bugs(project_dir)
+
+    if not bugs:
+        console.print("[yellow]No bugs found.[/yellow]")
+        return
+
+    table = Table(title=f"Bugs for {project_config['name']}")
+    table.add_column("ID", style="cyan")
+    table.add_column("Status", style="bold")
+    table.add_column("Description")
+    table.add_column("Date")
+
+    for bug in bugs:
+        status_style = "green" if bug['status'] == 'Закрыт' else "red"
+        table.add_row(
+            bug['id'],
+            f"[{status_style}]{bug['status']}[/{status_style}]",
+            bug['description'][:50] + "..." if len(bug['description']) > 50 else bug['description'],
+            bug['timestamp']
+        )
+
+    console.print(table)
+
+def mark_done(bug_id: str):
+    """Mark bug as done"""
+    project_dir = Path.cwd()
+
+    if mark_bug_done(project_dir, bug_id):
+        console.print(f"[green]Bug {bug_id} marked as done![/green]")
+    else:
+        console.print(f"[red]Bug {bug_id} not found.[/red]")
+
+def record_bug():
+    """Record voice and create bug"""
+    # Check configuration
+    config = get_config()
+    if not config.get('api_key'):
+        console.print("[red]API key not configured. Run 'bug-voice --config' first.[/red]")
+        return
+
+    project_dir = Path.cwd()
+    project_config = get_project_config(project_dir)
+
+    if not project_config.get('name'):
+        console.print("[red]No project found. Run 'bug-voice --project init' first.[/red]")
+        return
+
+    console.print(f"[bold blue]Project:[/bold blue] {project_config['name']}")
+
+    # Record audio
+    try:
+        console.print("\n[dim]Press Enter to start recording (max 30 seconds)...[/dim]")
+        input()
+
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            console=console,
+        ) as progress:
+            task = progress.add_task("Recording...", total=None)
+
+            audio = record_audio(duration=30)
+            progress.update(task, description="Processing audio...")
+
+            # Convert to base64
+            audio_base64 = audio_to_base64(audio)
+
+            # Transcribe
+            client = ZAIClient(config['api_key'])
+            text = client.transcribe_audio(audio_base64)
+
+            if not text.strip():
+                console.print("[red]No speech detected. Try again.[/red]")
+                return
+
+            console.print(f"\n[bold]Recognized:[/bold] {text}")
+
+            # Parse command
+            progress.update(task, description="Parsing command...")
+            parsed = client.parse_command(text, project_config['name'])
+
+            console.print(f"\n[bold cyan]Parsed:[/bold cyan]")
+            console.print(f"  Project: {parsed.get('project', project_config['name'])}")
+            console.print(f"  Type: {parsed.get('type', 'bug')}")
+            console.print(f"  Priority: {parsed.get('priority', 'medium')}")
+            console.print(f"  Description: {parsed.get('description', text)}")
+
+            # Confirm
+            if Confirm.ask("\nSave this bug?"):
+                bug_id = save_bug(project_dir, parsed)
+                console.print(f"[green]Bug {bug_id} saved![/green]")
+
+                # Offer to copy
+                if project_config.get('chat_url'):
+                    if Confirm.ask("Copy bug + chat URL to clipboard?"):
+                        try:
+                            import pyperclip
+                            clipboard_text = f"Баг: {parsed.get('description', text)}\n\nURL: {project_config['chat_url']}"
+                            pyperclip.copy(clipboard_text)
+                            console.print("[green]Copied to clipboard![/green]")
+                        except ImportError:
+                            console.print("[yellow]Install pyperclip for clipboard support: pip install pyperclip[/yellow]")
+
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Cancelled.[/yellow]")
+    except Exception as e:
+        console.print(f"[red]Error: {e}[/red]")
+        raise
+
+# ============================================================================
+# Entry Point
+# ============================================================================
+
+if __name__ == '__main__':
+    cli()
